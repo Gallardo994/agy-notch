@@ -134,7 +134,7 @@ if rawArgs.isEmpty {
             "hook": "Stop",
             "pid": pid,
             "demo": true,
-            "event": ["conversationId": "demo-1", "terminationReason": "NO_TOOL_CALL", "error": ""],
+            "event": ["conversationId": "demo-1", "terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "error": ""],
         ])
         print("Completed 1 -> Active: 1 (with brief success flash)")
         usleep(1_800_000)
@@ -142,7 +142,7 @@ if rawArgs.isEmpty {
             "hook": "Stop",
             "pid": pid,
             "demo": true,
-            "event": ["conversationId": "demo-2", "terminationReason": "NO_TOOL_CALL", "error": ""],
+            "event": ["conversationId": "demo-2", "terminationReason": "NO_TOOL_CALL", "fullyIdle": true, "error": ""],
         ])
         print("Completed 2 -> Done")
 

@@ -15,6 +15,7 @@ final class ActivityStore {
     private struct SessionEntry {
         var pid: pid_t
         var lastSeen: Date
+        var waitingBackground: Bool
     }
 
     private let lock = NSLock()
@@ -27,6 +28,7 @@ final class ActivityStore {
 
     private let successDuration: TimeInterval = 3.2
     private let staleTimeout: TimeInterval = 600.0
+    private let backgroundStaleTimeout: TimeInterval = 3600.0
 
     func start() {
         DispatchQueue.main.async { [weak self] in
@@ -62,15 +64,21 @@ final class ActivityStore {
         lock.lock()
         switch hook {
         case "PreInvocation", "SessionStart":
-            activeSessions[convID] = SessionEntry(pid: pid, lastSeen: now)
+            activeSessions[convID] = SessionEntry(pid: pid, lastSeen: now, waitingBackground: false)
         case "Stop":
-            activeSessions.removeValue(forKey: convID)
             let reason = (event["terminationReason"] as? String)?.uppercased() ?? ""
             let errStr = ((event["error"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            let succeeded = errStr.isEmpty && reason != "ERROR" && reason != "CANCELLED" && reason != "CANCELED"
-            if succeeded {
-                successUntil = now.addingTimeInterval(successDuration)
-                scheduleSuccessClear = true
+            let isFailureOrCancel = !errStr.isEmpty || reason == "ERROR" || reason.contains("CANCEL")
+            let fullyIdle = (event["fullyIdle"] as? Bool) ?? true
+
+            if !fullyIdle && !isFailureOrCancel {
+                activeSessions[convID] = SessionEntry(pid: pid, lastSeen: now, waitingBackground: true)
+            } else {
+                activeSessions.removeValue(forKey: convID)
+                if !isFailureOrCancel {
+                    successUntil = now.addingTimeInterval(successDuration)
+                    scheduleSuccessClear = true
+                }
             }
         default:
             break
@@ -116,7 +124,8 @@ final class ActivityStore {
         lock.lock()
         let before = activeSessions.count
         activeSessions = activeSessions.filter { _, entry in
-            now.timeIntervalSince(entry.lastSeen) <= staleTimeout
+            let limit = entry.waitingBackground ? backgroundStaleTimeout : staleTimeout
+            return now.timeIntervalSince(entry.lastSeen) <= limit
         }
         let expiredSuccess: Bool
         if let until = successUntil, until <= now {
