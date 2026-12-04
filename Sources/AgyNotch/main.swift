@@ -33,7 +33,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 let event = (msg["event"] as? [String: Any]) ?? [:]
                 let rawPID = (msg["pid"] as? Int32) ?? (msg["pid"] as? Int).map(Int32.init) ?? peerPID
                 let isDemo = (msg["demo"] as? Bool) ?? false
-                self.store.handleHook(hook: hook, event: event, pid: rawPID, isDemo: isDemo)
+                let lsAddress = msg["lsAddress"] as? String
+                let csrfToken = msg["csrfToken"] as? String
+                self.store.handleHook(
+                    hook: hook,
+                    event: event,
+                    pid: rawPID,
+                    lsAddress: lsAddress,
+                    csrfToken: csrfToken,
+                    isDemo: isDemo
+                )
                 return ["ok": true]
             }
             return nil

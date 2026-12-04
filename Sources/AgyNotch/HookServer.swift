@@ -231,7 +231,7 @@ final class HookServer {
 enum HookInstaller {
     private static func hookCommand(for eventName: String) -> String {
         let sock = Paths.socketPath.replacingOccurrences(of: "'", with: "'\\''")
-        return "printf '{}'; { printf '{\"hook\":\"\(eventName)\",\"pid\":%d,\"event\":' \"$PPID\"; cat; printf '}'; } | /usr/bin/nc -w 1 -U '\(sock)' >/dev/null 2>&1; exit 0"
+        return "printf '{}'; { printf '{\"hook\":\"\(eventName)\",\"pid\":%d,\"lsAddress\":\"%s\",\"csrfToken\":\"%s\",\"event\":' \"$PPID\" \"${ANTIGRAVITY_LS_ADDRESS:-}\" \"${ANTIGRAVITY_CSRF_TOKEN:-}\"; cat; printf '}'; } | /usr/bin/nc -w 1 -U '\(sock)' >/dev/null 2>&1; exit 0"
     }
 
     static func install() -> Bool {
