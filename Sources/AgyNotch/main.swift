@@ -110,8 +110,13 @@ if rawArgs.isEmpty {
         if let res = HookServer.send(["action": "status"]) {
             let mode = res["mode"] as? String ?? "unknown"
             let count = res["activeCount"] as? Int ?? 0
+            let waiting = res["waitingCount"] as? Int ?? 0
             print("Daemon: RUNNING")
-            print("State:  \(mode) (active: \(count))")
+            if waiting > 0 {
+                print("State:  \(mode) (active: \(count), waiting: \(waiting))")
+            } else {
+                print("State:  \(mode) (active: \(count))")
+            }
             print("Hooks:  \(hooksOK ? "installed (\(Paths.hooksFile))" : "not installed")")
         } else {
             print("Daemon: STOPPED")
@@ -132,13 +137,41 @@ if rawArgs.isEmpty {
         print("Active: 1")
         usleep(1_400_000)
         _ = HookServer.send([
+            "hook": "DemoWaiting",
+            "pid": pid,
+            "demo": true,
+            "event": ["conversationId": "demo-1", "waitingKind": "permission"],
+        ])
+        print("Waiting (permission): 1")
+        usleep(2_200_000)
+        _ = HookServer.send([
+            "hook": "PreInvocation",
+            "pid": pid,
+            "demo": true,
+            "event": ["conversationId": "demo-1"],
+        ])
+        _ = HookServer.send([
             "hook": "PreInvocation",
             "pid": pid,
             "demo": true,
             "event": ["conversationId": "demo-2"],
         ])
         print("Active: 2")
-        usleep(1_400_000)
+        usleep(1_200_000)
+        _ = HookServer.send([
+            "hook": "DemoWaiting",
+            "pid": pid,
+            "demo": true,
+            "event": ["conversationId": "demo-2", "waitingKind": "question"],
+        ])
+        print("Waiting (question): 2")
+        usleep(2_200_000)
+        _ = HookServer.send([
+            "hook": "PreInvocation",
+            "pid": pid,
+            "demo": true,
+            "event": ["conversationId": "demo-2"],
+        ])
         _ = HookServer.send([
             "hook": "Stop",
             "pid": pid,

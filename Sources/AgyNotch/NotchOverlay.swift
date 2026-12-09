@@ -33,7 +33,7 @@ struct NotchGeometry {
 }
 
 final class NotchViewModel: ObservableObject {
-    @Published var snapshot: NotchSnapshot = NotchSnapshot(mode: .hidden, activeCount: 0)
+    @Published var snapshot: NotchSnapshot = NotchSnapshot(mode: .hidden, activeCount: 0, waitingCount: 0)
     @Published var geometry: NotchGeometry = NotchGeometry.current()
 }
 
@@ -97,6 +97,44 @@ struct ActivitySpinner: View {
     }
 }
 
+struct WaitingPulseIcon: View {
+    let kind: WaitingKind
+    @State private var pulsing = false
+
+    private static let amber = Color(red: 0.992, green: 0.839, blue: 0.388)
+
+    private var symbolName: String {
+        switch kind {
+        case .question:
+            return "questionmark.circle.fill"
+        case .permission:
+            return "exclamationmark.circle.fill"
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(Self.amber.opacity(pulsing ? 0.28 : 0.06))
+                .frame(width: 20, height: 20)
+                .scaleEffect(pulsing ? 1.12 : 0.82)
+
+            Image(systemName: symbolName)
+                .font(.system(size: 13.5, weight: .semibold))
+                .foregroundColor(Self.amber)
+                .scaleEffect(pulsing ? 1.06 : 0.94)
+                .opacity(pulsing ? 1.0 : 0.72)
+        }
+        .frame(width: 20, height: 20)
+        .onAppear {
+            pulsing = false
+            withAnimation(.easeInOut(duration: 0.85).repeatForever(autoreverses: true)) {
+                pulsing = true
+            }
+        }
+    }
+}
+
 struct NotchIndicatorView: View {
     @ObservedObject var model: NotchViewModel
     let onTap: () -> Void
@@ -153,9 +191,12 @@ struct NotchIndicatorView: View {
         switch model.snapshot.mode {
         case .hidden:
             EmptyView()
-        case .active(_, let recentSuccess):
+        case .active(_, let recentSuccess, let waiting):
             ZStack {
-                if recentSuccess {
+                if let waiting {
+                    WaitingPulseIcon(kind: waiting)
+                        .transition(.scale.combined(with: .opacity))
+                } else if recentSuccess {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundColor(Color(red: 0.43, green: 0.84, blue: 0.55))
@@ -180,10 +221,14 @@ struct NotchIndicatorView: View {
         switch model.snapshot.mode {
         case .hidden:
             EmptyView()
-        case .active(let count, _):
+        case .active(let count, _, let waiting):
             Text("\(count)")
                 .font(.system(size: 12.5, weight: .semibold, design: .rounded).monospacedDigit())
-                .foregroundColor(Color(red: 0.93, green: 0.92, blue: 0.94))
+                .foregroundColor(
+                    waiting != nil
+                        ? Color(red: 0.992, green: 0.839, blue: 0.388)
+                        : Color(red: 0.93, green: 0.92, blue: 0.94)
+                )
                 .padding(.trailing, 4)
                 .contentTransition(.numericText())
         case .success:
