@@ -6,6 +6,7 @@ enum Paths {
     static let dataDir = "\(home)/.local/share/agy-notch"
     static let socketPath = "\(dataDir)/hooks.sock"
     static let hooksFile = "\(home)/.gemini/config/hooks.json"
+    static let summariesDBPath = "\(home)/.gemini/antigravity/conversation_summaries.db"
     static let hookKey = "agy-notch"
     static let appInstallDir = "\(home)/Applications/AgyNotch.app"
     static let cliSymlink = "\(home)/.local/bin/agy-notch"

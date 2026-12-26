@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SQLite3
 
 enum WaitingKind: String, Equatable {
     case permission
@@ -19,11 +20,6 @@ struct NotchSnapshot: Equatable {
 }
 
 final class ActivityStore {
-    private struct PendingRequirement: Equatable {
-        let kind: WaitingKind
-        let delay: TimeInterval
-    }
-
     private struct SessionEntry {
         var pid: pid_t
         var lastSeen: Date
@@ -33,26 +29,22 @@ final class ActivityStore {
         var lsAddress: String?
         var csrfToken: String?
         var transcriptPath: String?
-        var artifactDirectoryPath: String?
-        var workspacePaths: [String]
         var initialNumSteps: Int?
         var initialTranscriptSize: UInt64
         var lastCheckedTranscriptSize: UInt64
         var lastLSProbe: Date?
-        var trackedPlannerStep: Int?
-        var trackedPlannerFirstSeen: Date?
-        var pendingRequirements: [PendingRequirement]
+        var transcriptWaiting: WaitingKind?
         var waitingKind: WaitingKind?
-        var demoWaitingKind: WaitingKind?
     }
 
     private enum TranscriptInspection {
         case unchanged
         case canceled
-        case active(plannerStep: Int?, mtime: Date?, requirements: [PendingRequirement])
+        case active(waiting: WaitingKind?)
     }
 
     private let lock = NSLock()
+    private let summariesDBPath: String
     private let probeQueue = DispatchQueue(label: "com.gallardo994.agy-notch.probe", qos: .utility)
     private let urlSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -77,6 +69,10 @@ final class ActivityStore {
     private let pollInterval: TimeInterval = 0.5
     private let lsProbeInterval: TimeInterval = 2.0
     private let lsProbeGracePeriod: TimeInterval = 2.0
+
+    init(summariesDBPath: String = Paths.summariesDBPath) {
+        self.summariesDBPath = summariesDBPath
+    }
 
     func start() {
         DispatchQueue.main.async { [weak self] in
@@ -119,11 +115,6 @@ final class ActivityStore {
         let resolvedAddr = (cleanAddr?.isEmpty == false) ? cleanAddr : nil
         let resolvedToken = (cleanToken?.isEmpty == false) ? cleanToken : nil
         let resolvedTranscript = Self.resolveTranscriptPath(event: event)
-        let resolvedArtifactDir = (event["artifactDirectoryPath"] as? String)?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedWorkspaces = (event["workspacePaths"] as? [String])?
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
         let initialSteps = event["initialNumSteps"] as? Int
         let transcriptSize = resolvedTranscript.map(Self.fileSize(atPath:)) ?? 0
 
@@ -144,25 +135,18 @@ final class ActivityStore {
                 lsAddress: resolvedAddr ?? prev?.lsAddress,
                 csrfToken: resolvedToken ?? prev?.csrfToken,
                 transcriptPath: resolvedTranscript ?? prev?.transcriptPath,
-                artifactDirectoryPath: (resolvedArtifactDir?.isEmpty == false ? resolvedArtifactDir : nil) ?? prev?.artifactDirectoryPath,
-                workspacePaths: (resolvedWorkspaces?.isEmpty == false ? resolvedWorkspaces! : nil) ?? prev?.workspacePaths ?? [],
                 initialNumSteps: initialSteps ?? prev?.initialNumSteps,
                 initialTranscriptSize: transcriptSize,
                 lastCheckedTranscriptSize: 0,
                 lastLSProbe: nil,
-                trackedPlannerStep: nil,
-                trackedPlannerFirstSeen: nil,
-                pendingRequirements: [],
-                waitingKind: nil,
-                demoWaitingKind: nil
+                transcriptWaiting: nil,
+                waitingKind: nil
             )
         case "DemoWaiting":
             if isDemo, var entry = activeSessions[convID] {
                 let raw = (event["waitingKind"] as? String)?.lowercased() ?? ""
-                let kind = WaitingKind(rawValue: raw)
                 entry.lastSeen = now
-                entry.demoWaitingKind = kind
-                entry.waitingKind = kind
+                entry.waitingKind = WaitingKind(rawValue: raw)
                 activeSessions[convID] = entry
             }
         case "Stop":
@@ -182,17 +166,12 @@ final class ActivityStore {
                     lsAddress: resolvedAddr ?? prev?.lsAddress,
                     csrfToken: resolvedToken ?? prev?.csrfToken,
                     transcriptPath: resolvedTranscript ?? prev?.transcriptPath,
-                    artifactDirectoryPath: (resolvedArtifactDir?.isEmpty == false ? resolvedArtifactDir : nil) ?? prev?.artifactDirectoryPath,
-                    workspacePaths: (resolvedWorkspaces?.isEmpty == false ? resolvedWorkspaces! : nil) ?? prev?.workspacePaths ?? [],
                     initialNumSteps: initialSteps ?? prev?.initialNumSteps,
                     initialTranscriptSize: transcriptSize,
                     lastCheckedTranscriptSize: transcriptSize,
                     lastLSProbe: prev?.lastLSProbe,
-                    trackedPlannerStep: nil,
-                    trackedPlannerFirstSeen: nil,
-                    pendingRequirements: [],
-                    waitingKind: nil,
-                    demoWaitingKind: nil
+                    transcriptWaiting: nil,
+                    waitingKind: nil
                 )
             } else {
                 activeSessions.removeValue(forKey: convID)
@@ -275,19 +254,6 @@ final class ActivityStore {
             changed = true
         }
 
-        for (convID, var entry) in activeSessions where !entry.isDemo && !entry.waitingBackground {
-            let computed = Self.resolveWaitingKind(
-                requirements: entry.pendingRequirements,
-                firstSeen: entry.trackedPlannerFirstSeen,
-                now: now
-            )
-            if computed != entry.waitingKind {
-                entry.waitingKind = computed
-                activeSessions[convID] = entry
-                changed = true
-            }
-        }
-
         if let until = successUntil, until <= now {
             successUntil = nil
             changed = true
@@ -311,18 +277,23 @@ final class ActivityStore {
     }
 
     private func reconcile(candidates: [String: SessionEntry], now: Date) {
+        let dbWaitingByConv = Self.queryWaitingConversations(
+            dbPath: summariesDBPath,
+            activeIDs: Set(candidates.keys)
+        )
+
         for (convID, entry) in candidates {
+            var checkedSize: UInt64?
+            var transcriptWaitingUpdate: WaitingKind??
+
             if let path = entry.transcriptPath {
-                let (size, mtime) = Self.fileStats(atPath: path)
+                let size = Self.fileSize(atPath: path)
                 if size != entry.lastCheckedTranscriptSize {
                     let inspection = Self.inspectTranscript(
                         path: path,
                         size: size,
-                        mtime: mtime,
                         initialNumSteps: entry.initialNumSteps,
-                        initialSize: entry.initialTranscriptSize,
-                        workspacePaths: entry.workspacePaths,
-                        artifactDirectoryPath: entry.artifactDirectoryPath
+                        initialSize: entry.initialTranscriptSize
                     )
                     switch inspection {
                     case .canceled:
@@ -330,18 +301,23 @@ final class ActivityStore {
                         continue
                     case .unchanged:
                         break
-                    case .active(let plannerStep, let fileMTime, let requirements):
-                        updateTranscriptState(
-                            convID: convID,
-                            generation: entry.generation,
-                            size: size,
-                            plannerStep: plannerStep,
-                            fileMTime: fileMTime,
-                            requirements: requirements,
-                            now: now
-                        )
+                    case .active(let waiting):
+                        checkedSize = size
+                        transcriptWaitingUpdate = .some(waiting)
                     }
                 }
+            }
+
+            let dbWaiting = dbWaitingByConv?[convID]
+            if checkedSize != nil || dbWaiting != nil {
+                updateSessionState(
+                    convID: convID,
+                    generation: entry.generation,
+                    checkedSize: checkedSize,
+                    transcriptWaiting: transcriptWaitingUpdate,
+                    dbWaiting: dbWaiting,
+                    now: now
+                )
             }
 
             let dueForLSProbe = entry.lastLSProbe.map { now.timeIntervalSince($0) >= lsProbeInterval } ?? true
@@ -355,13 +331,12 @@ final class ActivityStore {
         }
     }
 
-    private func updateTranscriptState(
+    private func updateSessionState(
         convID: String,
         generation: UInt64,
-        size: UInt64,
-        plannerStep: Int?,
-        fileMTime: Date?,
-        requirements: [PendingRequirement],
+        checkedSize: UInt64?,
+        transcriptWaiting: WaitingKind??,
+        dbWaiting: Bool?,
         now: Date
     ) {
         lock.lock()
@@ -369,37 +344,28 @@ final class ActivityStore {
             lock.unlock()
             return
         }
-        current.lastCheckedTranscriptSize = size
-
-        if current.waitingBackground {
-            activeSessions[convID] = current
-            lock.unlock()
-            return
+        if let checkedSize {
+            current.lastCheckedTranscriptSize = checkedSize
+        }
+        if let transcriptWaiting {
+            current.transcriptWaiting = transcriptWaiting
         }
 
-        if let plannerStep, !requirements.isEmpty {
-            if current.trackedPlannerStep != plannerStep {
-                current.trackedPlannerStep = plannerStep
-                if let fileMTime {
-                    current.trackedPlannerFirstSeen = min(now, max(current.lastSeen, fileMTime))
-                } else {
-                    current.trackedPlannerFirstSeen = now
-                }
+        let resolvedWaiting: WaitingKind?
+        if let dbWaiting {
+            if dbWaiting {
+                resolvedWaiting = (current.transcriptWaiting == .question) ? .question : .permission
+            } else {
+                resolvedWaiting = nil
             }
-            current.pendingRequirements = requirements
+        } else if current.waitingBackground {
+            resolvedWaiting = nil
         } else {
-            current.trackedPlannerStep = plannerStep
-            current.trackedPlannerFirstSeen = nil
-            current.pendingRequirements = []
+            resolvedWaiting = current.transcriptWaiting
         }
 
-        let newWaiting = Self.resolveWaitingKind(
-            requirements: current.pendingRequirements,
-            firstSeen: current.trackedPlannerFirstSeen,
-            now: now
-        )
-        let changed = (newWaiting != current.waitingKind)
-        current.waitingKind = newWaiting
+        let changed = (resolvedWaiting != current.waitingKind)
+        current.waitingKind = resolvedWaiting
         activeSessions[convID] = current
         let snap = computeSnapshotLocked(now: now)
         lock.unlock()
@@ -525,22 +491,6 @@ final class ActivityStore {
         }
     }
 
-    private static func resolveWaitingKind(
-        requirements: [PendingRequirement],
-        firstSeen: Date?,
-        now: Date
-    ) -> WaitingKind? {
-        guard !requirements.isEmpty, let firstSeen else { return nil }
-        let elapsed = max(0, now.timeIntervalSince(firstSeen))
-        var resolved: WaitingKind?
-        for req in requirements where elapsed >= req.delay {
-            if resolved == nil || req.kind == .permission {
-                resolved = req.kind
-            }
-        }
-        return resolved
-    }
-
     private static func isProcessAlive(_ pid: pid_t) -> Bool {
         if kill(pid, 0) == 0 {
             return true
@@ -561,25 +511,16 @@ final class ActivityStore {
     }
 
     private static func fileSize(atPath path: String) -> UInt64 {
-        fileStats(atPath: path).size
-    }
-
-    private static func fileStats(atPath path: String) -> (size: UInt64, mtime: Date?) {
         var st = stat()
-        guard stat(path, &st) == 0 else { return (0, nil) }
-        let size = UInt64(max(0, st.st_size))
-        let sec = TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1_000_000_000.0
-        return (size, Date(timeIntervalSince1970: sec))
+        guard stat(path, &st) == 0 else { return 0 }
+        return UInt64(max(0, st.st_size))
     }
 
     private static func inspectTranscript(
         path: String,
         size: UInt64,
-        mtime: Date?,
         initialNumSteps: Int?,
-        initialSize: UInt64,
-        workspacePaths: [String],
-        artifactDirectoryPath: String?
+        initialSize: UInt64
     ) -> TranscriptInspection {
         guard size > 0, let fh = FileHandle(forReadingAtPath: path) else { return .unchanged }
         defer { try? fh.close() }
@@ -639,7 +580,7 @@ final class ActivityStore {
         for idx in records.indices.reversed() {
             let recType = (records[idx]["type"] as? String)?.uppercased() ?? ""
             if recType == "USER_INPUT" {
-                return .active(plannerStep: nil, mtime: mtime, requirements: [])
+                return .active(waiting: nil)
             }
             if recType == "PLANNER_RESPONSE" {
                 latestPlannerIdx = idx
@@ -648,17 +589,17 @@ final class ActivityStore {
         }
 
         guard let plannerIdx = latestPlannerIdx else {
-            return .active(plannerStep: nil, mtime: mtime, requirements: [])
+            return .active(waiting: nil)
         }
         let planner = records[plannerIdx]
         guard let plannerStep = planner["step_index"] as? Int else {
-            return .active(plannerStep: nil, mtime: mtime, requirements: [])
+            return .active(waiting: nil)
         }
         if let initialNumSteps, plannerStep < initialNumSteps {
-            return .active(plannerStep: nil, mtime: mtime, requirements: [])
+            return .active(waiting: nil)
         }
         guard let toolCalls = planner["tool_calls"] as? [[String: Any]], !toolCalls.isEmpty else {
-            return .active(plannerStep: plannerStep, mtime: mtime, requirements: [])
+            return .active(waiting: nil)
         }
 
         var completedStepIndices: Set<Int> = []
@@ -672,120 +613,192 @@ final class ActivityStore {
             }
         }
 
-        var requirements: [PendingRequirement] = []
+        var waiting: WaitingKind?
         for (offsetIdx, call) in toolCalls.enumerated() {
             let expectedStep = plannerStep + 1 + offsetIdx
             if completedStepIndices.contains(expectedStep) {
                 continue
             }
-            guard let name = call["name"] as? String else { continue }
-            let args = (call["args"] as? [String: Any]) ?? [:]
-            if let req = classifyPendingTool(
-                name: name,
-                args: args,
-                workspacePaths: workspacePaths,
-                artifactDirectoryPath: artifactDirectoryPath
-            ) {
-                requirements.append(req)
+            guard let name = (call["name"] as? String)?.lowercased() else { continue }
+            switch name {
+            case "ask_question", "notify_user":
+                if waiting == nil {
+                    waiting = .question
+                }
+            case "ask_custom_permission":
+                waiting = .permission
+            default:
+                break
             }
         }
 
-        return .active(plannerStep: plannerStep, mtime: mtime, requirements: requirements)
+        return .active(waiting: waiting)
     }
 
-    private static func classifyPendingTool(
-        name: String,
-        args: [String: Any],
-        workspacePaths: [String],
-        artifactDirectoryPath: String?
-    ) -> PendingRequirement? {
-        let lower = name.lowercased()
-        switch lower {
-        case "ask_question", "notify_user":
-            return PendingRequirement(kind: .question, delay: 0.0)
-        case "ask_custom_permission":
-            return PendingRequirement(kind: .permission, delay: 0.0)
-        case "run_command", "run_shell_command":
-            if decodeArgBool(args["BypassSandbox"]) == true {
-                return PendingRequirement(kind: .permission, delay: 1.5)
+    private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+    private static func rawSummaryHasWaitingStep(_ bytes: UnsafeRawPointer?, length: Int) -> Bool {
+        guard let bytes, length > 0 else { return false }
+        let buf = bytes.assumingMemoryBound(to: UInt8.self)
+        var i = 0
+
+        func readVarint() -> UInt64? {
+            var val: UInt64 = 0
+            var shift: UInt64 = 0
+            while i < length {
+                let b = buf[i]
+                i += 1
+                val |= UInt64(b & 0x7F) << shift
+                if (b & 0x80) == 0 {
+                    return val
+                }
+                shift += 7
+                if shift >= 64 {
+                    return nil
+                }
             }
-            let waitMs = decodeArgDouble(args["WaitMsBeforeAsync"]) ?? 5000.0
-            let clampedSec = min(max(waitMs / 1000.0, 0.5), 10.0)
-            return PendingRequirement(kind: .permission, delay: clampedSec + 1.5)
-        case "read_file", "write_file", "edit_file",
-             "view_file", "write_to_file", "replace_file_content", "multi_replace_file_content",
-             "list_dir", "find_by_name", "grep_search":
-            let targetPath = decodeArgString(
-                args["Path"]
-                    ?? args["TargetFile"]
-                    ?? args["AbsolutePath"]
-                    ?? args["DirectoryPath"]
-                    ?? args["SearchPath"]
-            )
-            if let targetPath,
-               isOutsideAllowedRoots(
-                   path: targetPath,
-                   workspacePaths: workspacePaths,
-                   artifactDirectoryPath: artifactDirectoryPath
-               ) {
-                return PendingRequirement(kind: .permission, delay: 1.5)
-            }
-            return PendingRequirement(kind: .permission, delay: 3.0)
-        default:
             return nil
         }
-    }
 
-    private static func isOutsideAllowedRoots(
-        path: String,
-        workspacePaths: [String],
-        artifactDirectoryPath: String?
-    ) -> Bool {
-        let standardized = (path as NSString).standardizingPath
-        guard standardized.hasPrefix("/") else { return false }
-        var allowed = workspacePaths.map { ($0 as NSString).standardizingPath }
-        if let artifactDirectoryPath, !artifactDirectoryPath.isEmpty {
-            allowed.append((artifactDirectoryPath as NSString).standardizingPath)
-        }
-        allowed.append("/tmp")
-        allowed.append("/private/tmp")
-        for root in allowed where !root.isEmpty {
-            if standardized == root || standardized.hasPrefix(root.hasSuffix("/") ? root : root + "/") {
+        while i < length {
+            guard let key = readVarint() else { break }
+            let fieldNumber = key >> 3
+            let wireType = key & 0x07
+            switch wireType {
+            case 0:
+                guard readVarint() != nil else { return false }
+            case 1:
+                guard i + 8 <= length else { return false }
+                i += 8
+            case 2:
+                guard let lenU64 = readVarint(), lenU64 <= UInt64(length - i) else { return false }
+                let len = Int(lenU64)
+                if fieldNumber == 8 && len > 0 {
+                    return true
+                }
+                i += len
+            case 5:
+                guard i + 4 <= length else { return false }
+                i += 4
+            default:
                 return false
             }
         }
-        return !workspacePaths.isEmpty
+        return false
     }
 
-    private static func decodeArgString(_ raw: Any?) -> String? {
-        guard let raw else { return nil }
-        if let s = raw as? String {
-            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.count >= 2, trimmed.hasPrefix("\""), trimmed.hasSuffix("\""),
-               let data = trimmed.data(using: .utf8),
-               let decoded = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) as? String {
-                return decoded
+    private static func queryWaitingConversations(
+        dbPath: String,
+        activeIDs: Set<String>
+    ) -> [String: Bool]? {
+        guard !activeIDs.isEmpty, FileManager.default.fileExists(atPath: dbPath) else {
+            return nil
+        }
+
+        var db: OpaquePointer?
+        let openRC = sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READWRITE, nil)
+        if openRC != SQLITE_OK {
+            if let db { sqlite3_close(db) }
+            db = nil
+            guard sqlite3_open_v2(dbPath, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK, db != nil else {
+                if let db { sqlite3_close(db) }
+                return nil
             }
-            return trimmed
         }
-        return String(describing: raw)
-    }
+        guard let db else { return nil }
+        defer { sqlite3_close(db) }
+        sqlite3_busy_timeout(db, 150)
+        sqlite3_exec(db, "PRAGMA query_only = ON;", nil, nil, nil)
 
-    private static func decodeArgBool(_ raw: Any?) -> Bool? {
-        if let b = raw as? Bool { return b }
-        if let n = raw as? NSNumber { return n.boolValue }
-        if let s = decodeArgString(raw)?.lowercased() {
-            if s == "true" || s == "1" { return true }
-            if s == "false" || s == "0" { return false }
+        var result: [String: Bool] = [:]
+
+        var directStmt: OpaquePointer?
+        let directSQL = "SELECT has_waiting_steps, killed, raw_summary FROM conversation_summaries WHERE conversation_id = ?1 LIMIT 1"
+        if sqlite3_prepare_v2(db, directSQL, -1, &directStmt, nil) == SQLITE_OK, let directStmt {
+            defer { sqlite3_finalize(directStmt) }
+            for convID in activeIDs {
+                sqlite3_reset(directStmt)
+                sqlite3_clear_bindings(directStmt)
+                sqlite3_bind_text(directStmt, 1, convID, -1, sqliteTransient)
+                if sqlite3_step(directStmt) == SQLITE_ROW {
+                    let hasWaitingCol = sqlite3_column_int(directStmt, 0) != 0
+                    let killed = sqlite3_column_int(directStmt, 1) != 0
+                    let rawPtr = sqlite3_column_blob(directStmt, 2)
+                    let rawLen = Int(sqlite3_column_bytes(directStmt, 2))
+                    let hasWaitingProto = rawSummaryHasWaitingStep(rawPtr, length: rawLen)
+                    result[convID] = (hasWaitingCol || hasWaitingProto) && !killed
+                }
+            }
+        } else {
+            return nil
         }
-        return nil
-    }
 
-    private static func decodeArgDouble(_ raw: Any?) -> Double? {
-        if let d = raw as? Double { return d }
-        if let i = raw as? Int { return Double(i) }
-        if let s = decodeArgString(raw) { return Double(s) }
-        return nil
+        var activeStmt: OpaquePointer?
+        let activeSQL = """
+        SELECT conversation_id, parent_conversation_id, spawner_conversation_id, has_waiting_steps, raw_summary
+        FROM conversation_summaries
+        WHERE killed = 0
+          AND (has_waiting_steps != 0
+               OR not_fully_idle != 0
+               OR status IN ('CASCADE_RUN_STATUS_RUNNING', 'CASCADE_RUN_STATUS_BUSY', 'CASCADE_RUN_STATUS_CANCELING'))
+        """
+        if sqlite3_prepare_v2(db, activeSQL, -1, &activeStmt, nil) == SQLITE_OK, let activeStmt {
+            defer { sqlite3_finalize(activeStmt) }
+            var unmatchedWaiting: [String] = []
+            while sqlite3_step(activeStmt) == SQLITE_ROW {
+                let hasWaitingCol = sqlite3_column_int(activeStmt, 3) != 0
+                let rawPtr = sqlite3_column_blob(activeStmt, 4)
+                let rawLen = Int(sqlite3_column_bytes(activeStmt, 4))
+                guard hasWaitingCol || rawSummaryHasWaitingStep(rawPtr, length: rawLen) else {
+                    continue
+                }
+
+                let cid = sqlite3_column_text(activeStmt, 0).map { String(cString: $0) } ?? ""
+                let parent = sqlite3_column_text(activeStmt, 1).map { String(cString: $0) } ?? ""
+                let spawner = sqlite3_column_text(activeStmt, 2).map { String(cString: $0) } ?? ""
+
+                if activeIDs.contains(cid) {
+                    result[cid] = true
+                } else if !parent.isEmpty && activeIDs.contains(parent) {
+                    result[parent] = true
+                } else if !spawner.isEmpty && activeIDs.contains(spawner) {
+                    result[spawner] = true
+                } else if !cid.isEmpty {
+                    unmatchedWaiting.append(cid)
+                }
+            }
+
+            if !unmatchedWaiting.isEmpty {
+                var parentStmt: OpaquePointer?
+                let parentSQL = "SELECT parent_id FROM conversation_parents WHERE conversation_id = ?1 LIMIT 1"
+                if sqlite3_prepare_v2(db, parentSQL, -1, &parentStmt, nil) == SQLITE_OK, let parentStmt {
+                    defer { sqlite3_finalize(parentStmt) }
+                    for waitingID in unmatchedWaiting {
+                        var cursor = waitingID
+                        for _ in 0..<8 {
+                            sqlite3_reset(parentStmt)
+                            sqlite3_clear_bindings(parentStmt)
+                            sqlite3_bind_text(parentStmt, 1, cursor, -1, sqliteTransient)
+                            guard sqlite3_step(parentStmt) == SQLITE_ROW,
+                                  let ptr = sqlite3_column_text(parentStmt, 0) else {
+                                break
+                            }
+                            let parentID = String(cString: ptr)
+                            if parentID.isEmpty || parentID == cursor {
+                                break
+                            }
+                            if activeIDs.contains(parentID) {
+                                result[parentID] = true
+                                break
+                            }
+                            cursor = parentID
+                        }
+                    }
+                }
+            }
+        }
+
+        return result.isEmpty ? nil : result
     }
 
     private static func isAntigravityApp(event: [String: Any]) -> Bool {
